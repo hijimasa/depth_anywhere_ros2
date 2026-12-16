@@ -4,9 +4,8 @@
 - 2台分の画像を batch=2 で一度に推論し、GPUの利用効率を上げる（従来はカメラ毎に
   別ノード・別モデルで、同一GPUを取り合っていた）。
 - backend パラメータで PyTorch / TensorRT を切り替えられる。TensorRT エンジンは
-  scripts/export_unifuse_onnx.py --batch 2 で作った ONNX を trtexec で変換して用意する。
-- model_name は UniFuse（既定）と EG360 に対応。EG360 は TensorRT 専用で、ONNX は
-  scripts/export_eg360_onnx.py で作る。
+  setup_engine コマンドで事前に用意する。
+- model_name は UniFuse（既定）と EG360 に対応。EG360 は TensorRT 専用。
 
 トピック（remapで実配線する）:
   購読: image_0, image_1, ...
@@ -20,9 +19,11 @@ from sensor_msgs.msg import Image, PointCloud2, PointField
 from cv_bridge import CvBridge
 
 import cv2
+import os
 import torch
 
 from depth_anywhere_ros2.infer import load_model, MEAN, STD
+from depth_anywhere_ros2.setup_engine import setup_command
 from depth_anywhere_ros2.smoothing import DepthSmoother
 from depth_anywhere_ros2.tri_calib import TriangulationCalibrator
 from depth_anywhere_ros2.utils.Projection import py360_E2C
@@ -79,8 +80,10 @@ class TRTBackend:
 
     _TRT_TO_TORCH_DTYPE = None
 
-    def __init__(self, engine_path, batch, equi_h, equi_w, export_script, requires_cube,
-                 logger):
+    def __init__(self, engine_path, batch, equi_h, equi_w, requires_cube, setup_cmd, logger):
+        if not os.path.isfile(engine_path):
+            raise RuntimeError(f'TensorRT エンジンがない: {engine_path}\n'
+                               f'次のコマンドで作成してください:\n  {setup_cmd}')
         import tensorrt as trt
         self.trt = trt
         TRTBackend._TRT_TO_TORCH_DTYPE = {
@@ -92,7 +95,8 @@ class TRTBackend:
         with open(engine_path, 'rb') as f:
             self.engine = trt.Runtime(trt_logger).deserialize_cuda_engine(f.read())
         if self.engine is None:
-            raise RuntimeError(f'TensorRT エンジンの読み込みに失敗: {engine_path}')
+            raise RuntimeError(f'TensorRT エンジンの読み込みに失敗: {engine_path}\n'
+                               f'TensorRT の版が変わった場合は作り直してください:\n  {setup_cmd}')
         self.context = self.engine.create_execution_context()
         self.stream = torch.cuda.Stream()
 
@@ -129,8 +133,7 @@ class TRTBackend:
             if name in expected and shape != expected[name]:
                 raise RuntimeError(
                     f'TensorRT エンジンの {name} 形状 {shape} が期待値 {expected[name]} と不一致。'
-                    f'{export_script} --batch {batch} --height {equi_h} --width {equi_w} '
-                    f'で作り直してください')
+                    f'次のコマンドで作り直してください:\n  {setup_cmd}')
             self.buffers[name] = torch.empty(shape, dtype=torch_dtype, device='cuda')
             logger.info(f'TRT tensor {name}: shape={shape}, dtype={dtype}')
 
@@ -236,10 +239,10 @@ class DepthAnywhereMulti(Node):
         # 推論バックエンド
         if backend_name == 'tensorrt':
             engine_path = gp('trt_engine_path')
-            export_script = 'export_unifuse_onnx.py' if self.requires_cube \
-                else 'export_eg360_onnx.py'
+            setup_cmd = setup_command('UniFuse' if self.requires_cube else 'EG360',
+                                      self.H, self.W, self.num_cameras, engine_path)
             self.backend = TRTBackend(engine_path, self.num_cameras, self.H, self.W,
-                                      export_script, self.requires_cube, self.get_logger())
+                                      self.requires_cube, setup_cmd, self.get_logger())
             self.get_logger().info(f'TensorRT backend: {engine_path}')
         else:
             self.backend = TorchBackend(self.device, self.model_name, self.H, self.W,

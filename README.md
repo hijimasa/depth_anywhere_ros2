@@ -81,58 +81,46 @@ ros2 run depth_anywhere_ros2 infer_multi --ros-args \
 
 ## TensorRT engine (optional)
 
-`infer_multi` の `backend: tensorrt` を使うには、**事前に一度だけ手動で**エンジンを作成する必要がある。
-ノード起動時に自動でエクスポートは行われない（エンジンのビルドは数分かかるうえ、GPU機種ごとに固有のため）。
+`infer_multi` の `backend: tensorrt` を使うには、事前にエンジンを作成しておく。
+ノード起動時に自動作成はしない（数分かかり、その間は深度が出ないため）。
 
-作成手順（**手順2は必ず実行する実機＝Jetson 上で行うこと**。エンジンは GPU 機種・TensorRT バージョンに依存し、他のマシンで作ったものは使えない。手順1の ONNX エクスポートだけは開発PCでも可）:
+**ノードを動かす環境（Jetson 実機）で**次を実行する。エンジンは GPU と TensorRT の版に固有で、
+他のマシンで作ったものは使えない。
 
 ```bash
-# 1. ONNX エクスポート（PyTorch モデル → ONNX。バッチサイズはカメラ台数に合わせる）
-cd <this package>
-python3 scripts/export_unifuse_onnx.py --height 256 --width 512 --batch 2
-
-# 2. TensorRT エンジンのビルド（Jetson 実機上で実行、数分かかる）
-/usr/src/tensorrt/bin/trtexec --onnx=unifuse_256x512_b2.onnx \
-    --saveEngine=/path/to/unifuse_256x512_b2_fp16.engine --fp16
+ros2 run depth_anywhere_ros2 setup_engine --model EG360 \
+    --output /path/to/eg360_384x768_b2_fp16.engine
 ```
+
+- `--output` には launch の `trt_engine_path` と同じパスを渡す。コンテナで使う場合は、
+  コンテナを消しても残る場所（マウントしたディレクトリ）にすること。
+- `--model` は `EG360`（既定 384x768）か `UniFuse`（既定 256x512）。解像度は `--height` / `--width`、
+  カメラ台数は `--batch`（既定 2）で変える。
+- 使えるエンジンがあれば何もしない。モデル・解像度・台数・TensorRT の版・ONNX のどれかが
+  変わっていれば作り直す。**JetPack の更新後は再実行すること。** `--force` で ONNX から作り直す。
+- ONNX はエンジンと同じディレクトリに残り（例: `eg360_384x768_b2.onnx`）、次回以降はそれを使う。
+  ネットワークが必要なのは ONNX を作る初回だけ。
+- ONNX 変換に必要なパッケージは一時ディレクトリに入れるので、普段の環境は変わらない。
+- Jetson で ONNX に変換できない場合（PyTorch 2.5 以降が必要）は、別の PC で
+  `scripts/export_eg360_onnx.py` / `scripts/export_unifuse_onnx.py` を使って変換し、
+  上記の名前でエンジンと同じディレクトリに置いてから実行する。
 
 作成したエンジンをノードに渡す:
 
 ```bash
 ros2 run depth_anywhere_ros2 infer_multi --ros-args \
-    -p backend:=tensorrt \
-    -p trt_engine_path:=/path/to/unifuse_256x512_b2_fp16.engine \
-    -p equi_h:=256 -p equi_w:=512
-```
-
-注意:
-- エンジンの形状（バッチ数・解像度）とノードのパラメータ（`num_cameras`, `equi_h`, `equi_w`）が
-  一致しない場合、起動時にエラーメッセージを出して停止する。
-- 解像度やバッチ数を変えた場合はエンジンの作り直しが必要。
-- JetPack を更新（TensorRT のバージョンが変わる）した場合もエンジンの作り直しが必要。
-
-### EG360 を使う場合 (infer_multi のみ)
-
-[EG360](https://github.com/denyingmxd/EG360) は UniFuse より軽い 360° 深度モデル。TensorRT 専用で、
-コードと重みは同梱していないので先に clone しておく。
-
-```bash
-# 1. ONNX エクスポート（開発PC）
-git clone https://github.com/denyingmxd/EG360 /path/to/EG360
-pip3 install "numpy<2" onnx onnxruntime
-python3 scripts/export_eg360_onnx.py --eg360-repo /path/to/EG360 \
-    --height 384 --width 768 --batch 2 --image theta.jpg
-
-# 2. TensorRT エンジンのビルド（Jetson 実機上）
-/usr/src/tensorrt/bin/trtexec --onnx=eg360_384x768_b2.onnx \
-    --saveEngine=/path/to/eg360_384x768_b2_fp16.engine --fp16
-
-# 3. 起動
-ros2 run depth_anywhere_ros2 infer_multi --ros-args \
     -p model_name:=EG360 -p backend:=tensorrt \
     -p trt_engine_path:=/path/to/eg360_384x768_b2_fp16.engine \
     -p equi_h:=384 -p equi_w:=768 -p scale_factor:=1.0
 ```
+
+エンジンがない場合や、形状がノードのパラメータ（`num_cameras`, `equi_h`, `equi_w`）と合わない場合は、
+実行すべき `setup_engine` コマンドを表示して停止する。
+
+### EG360 について (infer_multi のみ)
+
+[EG360](https://github.com/denyingmxd/EG360) は UniFuse より軽い 360° 深度モデル。TensorRT 専用。
+コードと重みは同梱せず、`setup_engine` が動作確認済みの版を `~/.cache/depth_anywhere_ros2` に取得する。
 
 - モデル出力は視差 [1/m] なので `scale_factor` は 1.0 を基準にする（UniFuse 用の値は流用しない）。
   ただし距離の絶対値は解像度でも変わるため、ビューワの `depth_scale.auto` などでの較正が前提。

@@ -50,6 +50,8 @@ setup(
         # Include all files from ckpt directories
         (os.path.join('share', package_name, 'ckpt'),
             [f for f in glob.glob('ckpt/**/*', recursive=True) if os.path.isfile(f)]),
+        # setup_engine から呼び出す ONNX エクスポートスクリプト
+        (os.path.join('share', package_name, 'scripts'), glob.glob('scripts/*.py')),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -62,6 +64,7 @@ setup(
         'console_scripts': [
             "infer = depth_anywhere_ros2.infer:main",
             "infer_multi = depth_anywhere_ros2.infer_multi:main",
+            "setup_engine = depth_anywhere_ros2.setup_engine:main",
         ],
     },
 )
