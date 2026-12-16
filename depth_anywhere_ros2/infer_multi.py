@@ -5,6 +5,8 @@
   別ノード・別モデルで、同一GPUを取り合っていた）。
 - backend パラメータで PyTorch / TensorRT を切り替えられる。TensorRT エンジンは
   scripts/export_unifuse_onnx.py --batch 2 で作った ONNX を trtexec で変換して用意する。
+- model_name は UniFuse（既定）と EG360 に対応。EG360 は TensorRT 専用で、ONNX は
+  scripts/export_eg360_onnx.py で作る。
 
 トピック（remapで実配線する）:
   購読: image_0, image_1, ...
@@ -72,11 +74,13 @@ class TRTBackend:
 
     入出力バッファには torch の CUDA テンソルを使う（pycuda 依存を避ける）。
     エンジンは静的形状 (B,3,H,W)/(B,3,H/2,3H) → (B,1,H,W) を想定。
+    cube 入力 (B,3,H/2,3H) は requires_cube のモデル（UniFuse）だけが持つ。
     """
 
     _TRT_TO_TORCH_DTYPE = None
 
-    def __init__(self, engine_path, batch, equi_h, equi_w, logger):
+    def __init__(self, engine_path, batch, equi_h, equi_w, export_script, requires_cube,
+                 logger):
         import tensorrt as trt
         self.trt = trt
         TRTBackend._TRT_TO_TORCH_DTYPE = {
@@ -107,6 +111,12 @@ class TRTBackend:
         else:
             names = [self.engine.get_binding_name(i) for i in range(self.engine.num_bindings)]
 
+        if ('cube' in names) != requires_cube:
+            raise RuntimeError(
+                f'TensorRT エンジンの入出力 {names} が model_name と合わない。'
+                f'trt_engine_path に別モデルのエンジンを指定していないか確認してください: '
+                f'{engine_path}')
+
         for name in names:
             if self.use_v3:
                 shape = tuple(self.engine.get_tensor_shape(name))
@@ -119,7 +129,7 @@ class TRTBackend:
             if name in expected and shape != expected[name]:
                 raise RuntimeError(
                     f'TensorRT エンジンの {name} 形状 {shape} が期待値 {expected[name]} と不一致。'
-                    f'export_unifuse_onnx.py --batch {batch} --height {equi_h} --width {equi_w} '
+                    f'{export_script} --batch {batch} --height {equi_h} --width {equi_w} '
                     f'で作り直してください')
             self.buffers[name] = torch.empty(shape, dtype=torch_dtype, device='cuda')
             logger.info(f'TRT tensor {name}: shape={shape}, dtype={dtype}')
@@ -136,8 +146,9 @@ class TRTBackend:
         with torch.cuda.stream(self.stream):
             self.buffers['equi'].copy_(
                 torch.from_numpy(equi_np).to(self.buffers['equi'].dtype), non_blocking=True)
-            self.buffers['cube'].copy_(
-                torch.from_numpy(cube_np).to(self.buffers['cube'].dtype), non_blocking=True)
+            if cube_np is not None:
+                self.buffers['cube'].copy_(
+                    torch.from_numpy(cube_np).to(self.buffers['cube'].dtype), non_blocking=True)
             if self.use_v3:
                 self.context.execute_async_v3(self.stream.cuda_stream)
             else:
@@ -214,14 +225,21 @@ class DepthAnywhereMulti(Node):
         if self.device.type == 'cuda':
             torch.backends.cudnn.benchmark = True
 
-        if self.model_name.upper() != 'UNIFUSE':
-            raise ValueError('infer_multi は現状 UniFuse のみ対応（cube入力前提のため）')
+        model_key = self.model_name.upper()
+        if model_key not in ('UNIFUSE', 'EG360'):
+            raise ValueError(f'infer_multi は UniFuse / EG360 のみ対応: {self.model_name}')
+        if model_key == 'EG360' and backend_name != 'tensorrt':
+            raise ValueError('EG360 は backend: tensorrt のみ対応')
+        # UniFuse だけが equirectangular に加えて cube 展開画像を入力に取る
+        self.requires_cube = (model_key == 'UNIFUSE')
 
         # 推論バックエンド
         if backend_name == 'tensorrt':
             engine_path = gp('trt_engine_path')
+            export_script = 'export_unifuse_onnx.py' if self.requires_cube \
+                else 'export_eg360_onnx.py'
             self.backend = TRTBackend(engine_path, self.num_cameras, self.H, self.W,
-                                      self.get_logger())
+                                      export_script, self.requires_cube, self.get_logger())
             self.get_logger().info(f'TensorRT backend: {engine_path}')
         else:
             self.backend = TorchBackend(self.device, self.model_name, self.H, self.W,
@@ -253,7 +271,8 @@ class DepthAnywhereMulti(Node):
             self.pubs_depth.append(self.create_publisher(Image, f'depth_{i}', 1))
             self.pubs_points.append(self.create_publisher(PointCloud2, f'points_{i}', 1))
 
-        self.E2C = py360_E2C(equ_h=self.H, equ_w=self.W, face_w=self.H // 2)
+        self.E2C = py360_E2C(equ_h=self.H, equ_w=self.W, face_w=self.H // 2) \
+            if self.requires_cube else None
         self.frame_count = 0
 
         # 三角測量較正（2カメラ時のみ）
@@ -302,7 +321,7 @@ class DepthAnywhereMulti(Node):
 
         self.get_logger().info(
             f'Multi-camera node initialized: {self.num_cameras} cams, '
-            f'model {self.H}x{self.W}, backend={backend_name}')
+            f'{self.model_name} {self.H}x{self.W}, backend={backend_name}')
 
     def cb_image(self, idx, msg, trigger):
         self.latest_msgs[idx] = msg
@@ -347,14 +366,17 @@ class DepthAnywhereMulti(Node):
                              interpolation=cv2.INTER_LINEAR)
             imgs_input.append(img)
             if self.input_h != self.H or self.input_w != self.W:
-                img_model = cv2.resize(img, (self.W, self.H), interpolation=cv2.INTER_LINEAR)
+                # img から作ると input < model のとき一度縮小した画像を拡大することになる
+                img_model = cv2.resize(img_orig, (self.W, self.H),
+                                       interpolation=cv2.INTER_LINEAR)
             else:
                 img_model = img
             equi_imgs.append(img_model)
-            cube_imgs.append(self.E2C.run(img_model))
+            if self.requires_cube:
+                cube_imgs.append(self.E2C.run(img_model))
 
         equi_np = normalize_batch(equi_imgs)
-        cube_np = normalize_batch(cube_imgs)
+        cube_np = normalize_batch(cube_imgs) if self.requires_cube else None
 
         # 2) バッチ推論 → (B,H,W) → 入力解像度・平滑化まで先に全カメラ分そろえる
         depth_batch = self.backend.infer(equi_np, cube_np)

@@ -111,6 +111,34 @@ ros2 run depth_anywhere_ros2 infer_multi --ros-args \
 - 解像度やバッチ数を変えた場合はエンジンの作り直しが必要。
 - JetPack を更新（TensorRT のバージョンが変わる）した場合もエンジンの作り直しが必要。
 
+### EG360 を使う場合 (infer_multi のみ)
+
+[EG360](https://github.com/denyingmxd/EG360) は UniFuse より軽い 360° 深度モデル。TensorRT 専用で、
+コードと重みは同梱していないので先に clone しておく。
+
+```bash
+# 1. ONNX エクスポート（開発PC）
+git clone https://github.com/denyingmxd/EG360 /path/to/EG360
+pip3 install "numpy<2" onnx onnxruntime
+python3 scripts/export_eg360_onnx.py --eg360-repo /path/to/EG360 \
+    --height 384 --width 768 --batch 2 --image theta.jpg
+
+# 2. TensorRT エンジンのビルド（Jetson 実機上）
+/usr/src/tensorrt/bin/trtexec --onnx=eg360_384x768_b2.onnx \
+    --saveEngine=/path/to/eg360_384x768_b2_fp16.engine --fp16
+
+# 3. 起動
+ros2 run depth_anywhere_ros2 infer_multi --ros-args \
+    -p model_name:=EG360 -p backend:=tensorrt \
+    -p trt_engine_path:=/path/to/eg360_384x768_b2_fp16.engine \
+    -p equi_h:=384 -p equi_w:=768 -p scale_factor:=1.0
+```
+
+- モデル出力は視差 [1/m] なので `scale_factor` は 1.0 を基準にする（UniFuse 用の値は流用しない）。
+  ただし距離の絶対値は解像度でも変わるため、ビューワの `depth_scale.auto` などでの較正が前提。
+- `input_h` / `input_w` は配信する半径マップの解像度。256x512 のままでもモデルには元画像から
+  直接縮小した `equi_h` x `equi_w` の画像が入る。
+
 ## License
 
 This project is licensed under the same terms as the original Depth-Anywhere project. Please refer to the original repository for licensing information.
